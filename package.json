@@ -52,6 +52,7 @@
     "labels:check": "node tools/sync-module-labels.ts && node tools/sync-org-issue-fields.ts",
     "labels:show-commands": "node tools/sync-module-labels.ts --show-commands",
     "start": "node lib/renovate.ts",
+    "start:hashin-review": "uv run --isolated --no-project --python 3.12 --with 'hashin @ git+https://github.com/dejanb/hashin.git@f453b63c8abe2ca624747920cdd1cded2f4b3fc9' node lib/renovate.ts --binary-source=global",
     "test": "run-s lint test-schema jest",
     "test-dirty": "git diff --exit-code",
     "test-e2e": "run-s 'test-e2e:*'",
