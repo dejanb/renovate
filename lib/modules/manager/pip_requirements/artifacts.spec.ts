@@ -2,7 +2,7 @@ import { codeBlock } from 'common-tags';
 import upath from 'upath';
 import { mockDeep } from 'vitest-mock-extended';
 import { mockExecAll } from '~test/exec-util.ts';
-import { fs } from '~test/util.ts';
+import { fs, hostRules } from '~test/util.ts';
 import { GlobalConfig } from '../../../config/global.ts';
 import type {
   InternalGlobalConfigOptions,
@@ -89,11 +89,7 @@ describe('modules/manager/pip_requirements/artifacts', () => {
 
     expect(execSnapshots).toMatchObject([
       {
-        cmd: 'hashin atomicwrites==1.4.0 -r requirements.txt',
-        options: { cwd: '/tmp/github/some/repo' },
-      },
-      {
-        cmd: "hashin 'boto3-stubs[iam] == 1.24.36.post1' -r requirements.txt",
+        cmd: "hashin atomicwrites==1.4.0 'boto3-stubs[iam] == 1.24.36.post1' -r requirements.txt",
         options: { cwd: '/tmp/github/some/repo' },
       },
     ]);
@@ -121,15 +117,167 @@ describe('modules/manager/pip_requirements/artifacts', () => {
 
     expect(execSnapshots).toMatchObject([
       {
-        cmd: 'hashin atomicwrites==1.4.0 -r requirements.txt',
-        options: { cwd: '/tmp/github/some/repo' },
-      },
-      {
-        cmd: "hashin 'boto3-stubs[iam] == 1.24.36.post1' -r requirements.txt",
+        cmd: "hashin atomicwrites==1.4.0 'boto3-stubs[iam] == 1.24.36.post1' -r requirements.txt",
         options: { cwd: '/tmp/github/some/repo' },
       },
     ]);
   });
+
+  it('uses the winning index and path-scoped credentials for each group of pins', async () => {
+    const registryUrl = 'https://packages.example.org/team/simple/';
+    hostRules.add({
+      hostType: 'pypi',
+      matchHost: registryUrl,
+      username: 'reader',
+      password: 'test@%23',
+    });
+    fs.readLocalFile.mockResolvedValueOnce('new contents');
+    const commands = mockExecAll();
+
+    await updateArtifacts({
+      packageFileName: 'requirements.txt',
+      updatedDeps: [
+        {
+          depName: 'atomicwrites',
+          registryUrl,
+          registryUrls: ['https://pypi.org/simple', registryUrl],
+        },
+        { depName: 'boto3-stubs', registryUrl },
+        {
+          depName: 'botocore',
+          registryUrl: 'https://packages.example.org/other/simple/',
+        },
+      ],
+      newPackageFileContent,
+      config,
+    });
+
+    expect(commands).toMatchObject([
+      {
+        cmd: "hashin atomicwrites==1.4.0 'boto3-stubs[iam] == 1.24.36.post1' -r requirements.txt --index-url -",
+        options: {
+          input:
+            'https://reader:test%40%2523@packages.example.org/team/simple/',
+        },
+      },
+      {
+        cmd: 'hashin botocore==1.27.46 -r requirements.txt --index-url -',
+        options: { input: 'https://packages.example.org/other/simple/' },
+      },
+    ]);
+  });
+
+  it('keeps the released hashin CLI for anonymous public PyPI', async () => {
+    const commands = mockExecAll();
+    await updateArtifacts({
+      packageFileName: 'requirements.txt',
+      updatedDeps: [
+        { depName: 'atomicwrites', registryUrl: 'https://pypi.org/pypi' },
+      ],
+      newPackageFileContent,
+      config,
+    });
+    expect(commands).toMatchObject([
+      {
+        cmd: 'hashin atomicwrites==1.4.0 -r requirements.txt --index-url https://pypi.org/',
+      },
+    ]);
+  });
+
+  it('uses a single configured index when the update has no recorded registry', async () => {
+    const commands = mockExecAll();
+    await updateArtifacts({
+      packageFileName: 'requirements.txt',
+      updatedDeps: [
+        {
+          depName: 'atomicwrites',
+          registryUrls: ['https://test.pypi.org/simple/'],
+        },
+      ],
+      newPackageFileContent,
+      config,
+    });
+    expect(commands).toMatchObject([
+      {
+        cmd: 'hashin atomicwrites==1.4.0 -r requirements.txt --index-url https://test.pypi.org/',
+      },
+    ]);
+  });
+
+  it('reports ambiguous registries when the source of a pin is unknown', async () => {
+    const commands = mockExecAll();
+    const result = await updateArtifacts({
+      packageFileName: 'requirements.txt',
+      updatedDeps: [
+        {
+          depName: 'atomicwrites',
+          registryUrls: [
+            'https://test.pypi.org/simple/',
+            'https://pypi.org/simple/',
+          ],
+        },
+      ],
+      newPackageFileContent,
+      config,
+    });
+    expect(result).toEqual([
+      {
+        artifactError: {
+          fileName: 'requirements.txt',
+          stderr: 'Could not identify the source registry for atomicwrites',
+        },
+      },
+    ]);
+    expect(commands).toBeEmpty();
+  });
+
+  it.each`
+    username     | password     | userinfo
+    ${'reader'}  | ${undefined} | ${'reader'}
+    ${undefined} | ${'token'}   | ${':token'}
+  `(
+    'passes single-field credentials on stdin',
+    async ({ username, password, userinfo }) => {
+      const registryUrl = 'https://packages.example.org/team/simple';
+      hostRules.add({ matchHost: registryUrl, username, password });
+      const commands = mockExecAll();
+      await updateArtifacts({
+        packageFileName: 'requirements.txt',
+        updatedDeps: [{ depName: 'atomicwrites', registryUrl }],
+        newPackageFileContent,
+        config,
+      });
+      expect(commands).toMatchObject([
+        {
+          options: {
+            input: `https://${userinfo}@packages.example.org/team/simple`,
+          },
+        },
+      ]);
+    },
+  );
+
+  it.each(['invalid', 'file:///registry'])(
+    'rejects invalid registry %s before executing hashin',
+    async (registryUrl) => {
+      const commands = mockExecAll();
+      const result = await updateArtifacts({
+        packageFileName: 'requirements.txt',
+        updatedDeps: [{ depName: 'atomicwrites', registryUrl }],
+        newPackageFileContent,
+        config,
+      });
+      expect(result).toEqual([
+        {
+          artifactError: {
+            fileName: 'requirements.txt',
+            stderr: 'Expected an HTTP(S) PyPI registry URL for hashin',
+          },
+        },
+      ]);
+      expect(commands).toBeEmpty();
+    },
+  );
 
   it('ignores falsy depNames', async () => {
     fs.readLocalFile.mockResolvedValueOnce('new content');
