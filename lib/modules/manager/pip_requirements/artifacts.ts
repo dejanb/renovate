@@ -2,10 +2,13 @@ import { isNonEmptyArray } from '@sindresorhus/is';
 import { quote } from 'shlex';
 import { TEMPORARY_ERROR } from '../../../constants/error-messages.ts';
 import { logger } from '../../../logger/index.ts';
+import { coerceArray } from '../../../util/array.ts';
 import { exec } from '../../../util/exec/index.ts';
 import type { ExecOptions } from '../../../util/exec/types.ts';
 import { ensureCacheDir, readLocalFile } from '../../../util/fs/index.ts';
 import { regEx } from '../../../util/regex.ts';
+import { isHttpUrl, parseUrl, trimTrailingSlash } from '../../../util/url.ts';
+import { findPypiIndexCredentials } from '../../datasource/pypi/host-rules.ts';
 import type { UpdateArtifact, UpdateArtifactsResult } from '../types.ts';
 import { resolveToolConstraint } from '../util.ts';
 import { extrasPattern } from './extract.ts';
@@ -47,7 +50,7 @@ export async function updateArtifacts({
     return null;
   }
   try {
-    const cmd: string[] = [];
+    const requirementsByIndex = new Map<string | undefined, string[]>();
     const rewrittenContent = newPackageFileContent.replace(regEx(/\\\n/g), '');
     for (const dep of updatedDeps) {
       if (!dep.depName) {
@@ -60,10 +63,27 @@ export async function updateArtifacts({
         // If there's a match, then the regular expression guarantees
         // that the named subgroup deepConstraint did match as well.
         const depConstraint = depAndHashMatch.groups!.depConstraint;
-        cmd.push(`hashin ${quote(depConstraint)} -r ${quote(packageFileName)}`);
+        if (
+          !dep.registryUrl &&
+          dep.registryUrls &&
+          dep.registryUrls.length > 1
+        ) {
+          return [
+            {
+              artifactError: {
+                fileName: packageFileName,
+                stderr: `Could not identify the source registry for ${dep.depName}`,
+              },
+            },
+          ];
+        }
+        const registryUrl = dep.registryUrl ?? dep.registryUrls?.[0];
+        const pins = coerceArray(requirementsByIndex.get(registryUrl));
+        pins.push(depConstraint);
+        requirementsByIndex.set(registryUrl, pins);
       }
     }
-    if (!cmd.length) {
+    if (!requirementsByIndex.size) {
       logger.debug('No hashin commands to run - returning');
       return null;
     }
@@ -84,7 +104,44 @@ export async function updateArtifacts({
         PIP_CACHE_DIR: await ensureCacheDir('pip'),
       },
     };
-    await exec(cmd, execOptions);
+    for (const [registryUrl, pins] of requirementsByIndex) {
+      const cmd = `hashin ${pins.map(quote).join(' ')} -r ${quote(packageFileName)}`;
+      if (!registryUrl) {
+        await exec(cmd, execOptions);
+        continue;
+      }
+      const index = parseUrl(registryUrl);
+      if (!index || !isHttpUrl(index)) {
+        return [
+          {
+            artifactError: {
+              fileName: packageFileName,
+              stderr: 'Expected an HTTP(S) PyPI registry URL for hashin',
+            },
+          },
+        ];
+      }
+      const { username, password } =
+        await findPypiIndexCredentials(registryUrl);
+      if (username !== undefined || password !== undefined) {
+        index.username = encodeURIComponent(username ?? '');
+        index.password = encodeURIComponent(password ?? '');
+      }
+      // Released hashin versions already support anonymous indexes at the origin root.
+      const root = index.origin;
+      if (
+        [root, `${root}/pypi`, `${root}/simple`].includes(
+          trimTrailingSlash(index.href),
+        )
+      ) {
+        await exec(`${cmd} --index-url ${quote(`${root}/`)}`, execOptions);
+      } else {
+        await exec(`${cmd} --index-url -`, {
+          ...execOptions,
+          input: index.href,
+        });
+      }
+    }
     const newContent = await readLocalFile(packageFileName, 'utf8');
     if (newContent === newPackageFileContent) {
       logger.debug(`${packageFileName} is unchanged`);

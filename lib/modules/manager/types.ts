@@ -378,6 +378,8 @@ export interface Upgrade<
   isRemediation?: boolean;
   isVulnerabilityAlert?: boolean;
   vulnerabilitySeverity?: string;
+  /** Registry that supplied the selected release. */
+  registryUrl?: string;
   registryUrls?: string[] | null;
   currentVersion?: string;
   replaceString?: string;
