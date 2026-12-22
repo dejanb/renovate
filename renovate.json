@@ -1,0 +1,8 @@
+{
+  "packageRules": [
+    {
+      "matchPackageNames": ["twine"],
+      "allowedVersions": "==1.6.2"
+    }
+  ]
+}

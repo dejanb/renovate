@@ -1,0 +1,5 @@
+--index-url https://test.pypi.org/simple/
+
+twine==1.5.0 \
+    --hash=sha256:5825a3cc72fc42148c697779397d2e5b39f3e5224c5b1e26e7461d1a38404268 \
+    --hash=sha256:d86b0f33f0c7df49e888b11c43b417da5520cbdbce9f20618b1494b600061e67
